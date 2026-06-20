@@ -1,0 +1,9 @@
+/target
+
+# Runtime files created next to the exe (machine-specific)
+/config.toml
+/state.json
+/output/
+
+# Generated snapshot(s)
+/cepea_etanol.json
