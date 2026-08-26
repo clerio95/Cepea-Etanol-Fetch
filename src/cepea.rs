@@ -1,9 +1,16 @@
-//! Fetching and parsing of the CEPEA/Esalq etanol indicator tables.
+//! Fetching and parsing of the weekly CEPEA/Esalq etanol indicators.
 //!
-//! Mirrors the logic of the ZamOS `mercado._cepea` Python module: two tables,
-//! `imagenet-indicador1` (hidratado) and `imagenet-indicador2` (anidro), each
-//! holding the current week on the first row and the previous week on the
-//! second.
+//! The indicators are read from Notícias Agrícolas, which republishes the
+//! CEPEA/Esalq series. The original source (cepea.org.br) sits behind a
+//! Cloudflare managed challenge and answers 403 to non-browser clients.
+//!
+//! Each indicator lives on its own page as a sequence of `table.cot-fisicas`
+//! blocks, newest first, one week per table:
+//!
+//! ```text
+//! | Data            | R$/Litro | Variação/Semana (%) |
+//! | 17 - 21/08/2026 | 2,2566   | +2,86               |
+//! ```
 
 use anyhow::{anyhow, bail, Context, Result};
 use scraper::{ElementRef, Html, Selector};
@@ -57,53 +64,41 @@ fn to_float_brl(raw: &str) -> Result<f64> {
         .with_context(|| format!("valor invalido: {raw:?}"))
 }
 
-/// Direct element children of `el` with the given tag name.
-fn child_elements<'a>(el: ElementRef<'a>, name: &str) -> Vec<ElementRef<'a>> {
-    el.children()
-        .filter_map(ElementRef::wrap)
-        .filter(|e| e.value().name() == name)
-        .collect()
-}
-
 fn cell_text(el: ElementRef<'_>) -> String {
-    el.text()
-        .collect::<String>()
-        .replace('\u{a0}', " ")
-        .trim()
-        .to_string()
+    let joined = el.text().collect::<String>().replace('\u{a0}', " ");
+    joined.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn cols_from_row(row: ElementRef<'_>, table_id: &str) -> Result<Vec<String>> {
-    let cols: Vec<String> = child_elements(row, "td")
-        .into_iter()
-        .map(cell_text)
+/// The first data row of a weekly table: `[periodo, preco, variacao]`.
+///
+/// The header row carries `<th>` rather than `<td>`, so it yields no cells and
+/// is skipped without needing to be recognised.
+fn week_row(table: ElementRef<'_>, td: &Selector, tr: &Selector) -> Option<Vec<String>> {
+    table.select(tr).find_map(|row| {
+        let cols: Vec<String> = row.select(td).map(cell_text).collect();
+        (cols.len() >= 2 && !cols[0].is_empty() && !cols[1].is_empty()).then_some(cols)
+    })
+}
+
+fn extract_indicator(doc: &Html, label: &str) -> Result<Indicator> {
+    let table_sel = Selector::parse("table.cot-fisicas")
+        .map_err(|e| anyhow!("seletor de tabela invalido: {e}"))?;
+    let tr = Selector::parse("tr").map_err(|e| anyhow!("seletor tr invalido: {e}"))?;
+    let td = Selector::parse("td").map_err(|e| anyhow!("seletor td invalido: {e}"))?;
+
+    // One table per week, newest first: [0] is the current week, [1] the previous.
+    let weeks: Vec<Vec<String>> = doc
+        .select(&table_sel)
+        .filter_map(|t| week_row(t, &td, &tr))
+        .take(2)
         .collect();
-    if cols.len() < 2 {
-        bail!("linha sem colunas suficientes em {table_id}");
-    }
-    Ok(cols)
-}
 
-fn extract_indicator(doc: &Html, table_id: &str) -> Result<Indicator> {
-    let selector = Selector::parse(&format!("table#{table_id}"))
-        .map_err(|e| anyhow!("seletor invalido para {table_id}: {e}"))?;
-    let table = doc
-        .select(&selector)
-        .next()
-        .ok_or_else(|| anyhow!("tabela {table_id} nao encontrada"))?;
-
-    let tbody = child_elements(table, "tbody")
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("tabela {table_id} sem tbody"))?;
-
-    let rows = child_elements(tbody, "tr");
-    if rows.len() < 2 {
-        bail!("tabela {table_id} tem menos de 2 linhas");
+    if weeks.len() < 2 {
+        bail!("{label}: menos de 2 semanas encontradas (layout da pagina mudou?)");
     }
 
-    let cur = cols_from_row(rows[0], table_id)?;
-    let prev = cols_from_row(rows[1], table_id)?;
+    let cur = &weeks[0];
+    let prev = &weeks[1];
 
     let cur_brl = to_float_brl(&cur[1])?;
     let prev_brl = to_float_brl(&prev[1])?;
@@ -111,51 +106,71 @@ fn extract_indicator(doc: &Html, table_id: &str) -> Result<Indicator> {
     Ok(Indicator {
         periodo: cur[0].clone(),
         data: cur[0].rsplit('-').next().unwrap_or("").trim().to_string(),
-        variacao_semana: cur.get(3).cloned().unwrap_or_default(),
+        variacao_semana: cur.get(2).cloned().unwrap_or_default(),
         preco_brl: cur[1].clone(),
         prev_preco_brl: prev[1].clone(),
         delta_brl: round4(cur_brl - prev_brl),
     })
 }
 
-/// Downloads the page and parses both indicators. Returns a `Snapshot`; a
-/// failure on a single table is recorded in `errors` rather than aborting,
-/// but if *both* tables fail the whole call errors out.
-pub fn fetch(url: &str, timeout_secs: u64) -> Result<Snapshot> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .user_agent("Mozilla/5.0")
-        .build()
-        .context("building HTTP client")?;
-
+fn get_page(client: &reqwest::blocking::Client, url: &str) -> Result<Html> {
     let resp = client
         .get(url)
         .send()
-        .with_context(|| format!("requesting {url}"))?
-        .error_for_status()
-        .context("CEPEA respondeu com erro HTTP")?;
+        .with_context(|| format!("requesting {url}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        // A bot-mitigation block looks nothing like an outage when you are
+        // reading cepea.log a week later, so name it explicitly.
+        let blocked = resp.headers().contains_key("cf-mitigated")
+            || matches!(status.as_u16(), 403 | 429 | 503);
+        if blocked {
+            bail!("{url} respondeu {status} (bloqueio anti-bot, nao indisponibilidade)");
+        }
+        bail!("{url} respondeu {status}");
+    }
+
     let body = resp.text().context("lendo corpo da resposta")?;
+    Ok(Html::parse_document(&body))
+}
 
-    let doc = Html::parse_document(&body);
+/// Downloads both indicator pages and parses them. Returns a `Snapshot`; a
+/// failure on a single indicator is recorded in `errors` rather than aborting,
+/// but if *both* fail the whole call errors out.
+pub fn fetch(url_hidratado: &str, url_anidro: &str, timeout_secs: u64) -> Result<Snapshot> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+             (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        )
+        .build()
+        .context("building HTTP client")?;
 
-    let mut snap = Snapshot {
-        fetched_at: chrono::Local::now().to_rfc3339(),
-        hidratado: None,
-        anidro: None,
-        errors: Vec::new(),
+    let mut errors = Vec::new();
+    let fetch_one = |label: &str, url: &str, errors: &mut Vec<String>| match get_page(&client, url)
+        .and_then(|doc| extract_indicator(&doc, label))
+    {
+        Ok(ind) => Some(ind),
+        Err(e) => {
+            errors.push(format!("{label}: {e:#}"));
+            None
+        }
     };
 
-    match extract_indicator(&doc, "imagenet-indicador1") {
-        Ok(ind) => snap.hidratado = Some(ind),
-        Err(e) => snap.errors.push(format!("Hidratado: {e}")),
-    }
-    match extract_indicator(&doc, "imagenet-indicador2") {
-        Ok(ind) => snap.anidro = Some(ind),
-        Err(e) => snap.errors.push(format!("Anidro: {e}")),
-    }
+    let hidratado = fetch_one("Hidratado", url_hidratado, &mut errors);
+    let anidro = fetch_one("Anidro", url_anidro, &mut errors);
+
+    let snap = Snapshot {
+        fetched_at: chrono::Local::now().to_rfc3339(),
+        hidratado,
+        anidro,
+        errors,
+    };
 
     if snap.hidratado.is_none() && snap.anidro.is_none() {
-        bail!("CEPEA indisponivel no momento: {}", snap.errors.join("; "));
+        bail!("nenhum indicador obtido: {}", snap.errors.join("; "));
     }
 
     Ok(snap)
@@ -169,37 +184,52 @@ mod tests {
     fn parses_brl_values() {
         assert_eq!(to_float_brl("1.234,56").unwrap(), 1234.56);
         assert_eq!(to_float_brl(" 3,90 ").unwrap(), 3.90);
+        assert_eq!(to_float_brl("2,2566").unwrap(), 2.2566);
         assert!(to_float_brl("").is_err());
         assert!(to_float_brl("abc").is_err());
     }
 
+    /// Mirrors the real Notícias Agrícolas markup: one table per week, newest
+    /// first, header in `<th>`.
     fn sample_html() -> String {
-        // Minimal stand-in for the two CEPEA tables.
         r#"
-        <table id="imagenet-indicador1"><tbody>
-          <tr><td>13/06 - 13/06/2026</td><td>3.250,40</td><td>x</td><td>0,5%</td></tr>
-          <tr><td>06/06 - 06/06/2026</td><td>3.200,00</td><td>x</td><td>-0,2%</td></tr>
-        </tbody></table>
-        <table id="imagenet-indicador2"><tbody>
-          <tr><td>13/06 - 13/06/2026</td><td>3.500,00</td><td>x</td><td>1,0%</td></tr>
-          <tr><td>06/06 - 06/06/2026</td><td>3.450,00</td><td>x</td><td>0,1%</td></tr>
-        </tbody></table>
+        <table class="cot-fisicas">
+          <tr><th>Data</th><th>R$/Litro</th><th>Variação/Semana (%)</th></tr>
+          <tr><td>17 - 21/08/2026</td><td>2,2566</td><td>+2,86</td></tr>
+        </table>
+        <table class="cot-fisicas">
+          <tr><th>Data</th><th>R$/Litro</th><th>Variação/Semana (%)</th></tr>
+          <tr><td>10 - 14/08/2026</td><td>2,1939</td><td>+7,24</td></tr>
+        </table>
+        <table class="cot-fisicas">
+          <tr><th>Data</th><th>R$/Litro</th><th>Variação/Semana (%)</th></tr>
+          <tr><td>03 - 07/08/2026</td><td>2,0457</td><td>+0,01</td></tr>
+        </table>
         "#
         .to_string()
     }
 
     #[test]
-    fn extracts_both_indicators() {
+    fn extracts_current_and_previous_week() {
         let doc = Html::parse_document(&sample_html());
-        let h = extract_indicator(&doc, "imagenet-indicador1").unwrap();
-        assert_eq!(h.preco_brl, "3.250,40");
-        assert_eq!(h.prev_preco_brl, "3.200,00");
-        assert_eq!(h.data, "13/06/2026");
-        assert_eq!(h.variacao_semana, "0,5%");
-        assert_eq!(h.delta_brl, 50.4);
+        let h = extract_indicator(&doc, "Hidratado").unwrap();
+        assert_eq!(h.periodo, "17 - 21/08/2026");
+        assert_eq!(h.data, "21/08/2026");
+        assert_eq!(h.preco_brl, "2,2566");
+        assert_eq!(h.prev_preco_brl, "2,1939");
+        assert_eq!(h.variacao_semana, "+2,86");
+        assert_eq!(h.delta_brl, 0.0627);
+    }
 
-        let a = extract_indicator(&doc, "imagenet-indicador2").unwrap();
-        assert_eq!(a.preco_brl, "3.500,00");
+    #[test]
+    fn errors_when_only_one_week_present() {
+        let doc = Html::parse_document(
+            r#"<table class="cot-fisicas">
+                 <tr><th>Data</th><th>R$/Litro</th></tr>
+                 <tr><td>17 - 21/08/2026</td><td>2,2566</td></tr>
+               </table>"#,
+        );
+        assert!(extract_indicator(&doc, "Hidratado").is_err());
     }
 
     #[test]
@@ -207,8 +237,8 @@ mod tests {
         let doc = Html::parse_document(&sample_html());
         let base = Snapshot {
             fetched_at: "t0".into(),
-            hidratado: Some(extract_indicator(&doc, "imagenet-indicador1").unwrap()),
-            anidro: Some(extract_indicator(&doc, "imagenet-indicador2").unwrap()),
+            hidratado: Some(extract_indicator(&doc, "Hidratado").unwrap()),
+            anidro: Some(extract_indicator(&doc, "Anidro").unwrap()),
             errors: vec![],
         };
         // Same values, different timestamp -> no change.

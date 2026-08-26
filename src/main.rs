@@ -54,7 +54,7 @@ fn run() -> Result<()> {
         }
     };
 
-    let snap = cepea::fetch(&cfg.url, cfg.timeout_secs)?;
+    let snap = cepea::fetch(&cfg.url_hidratado, &cfg.url_anidro, cfg.timeout_secs)?;
     if !snap.errors.is_empty() {
         eprintln!("Avisos durante o parsing: {}", snap.errors.join("; "));
     }

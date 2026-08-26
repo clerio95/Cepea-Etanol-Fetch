@@ -1,9 +1,8 @@
 # CepeaFetch
 
 Slim Rust fetcher for the CEPEA/Esalq **etanol** indicators (hidratado e anidro).
-On each run it scrapes <https://cepea.org.br/br/indicador/etanol.aspx>, compares
-the values against the last run, and writes a JSON snapshot **only when something
-changed**. Meant to run unattended every friday afternoon via Windows Task
+On each run it scrapes the weekly indicators, compares the values against the
+last run, and writes a JSON snapshot **only when something changed**. Meant to run unattended every friday afternoon via Windows Task
 Scheduler.
 
 ## Install on Windows (one-liner)
@@ -29,7 +28,8 @@ job. Then edit `output_dir` in that `config.toml`.
 ## Configuration (`config.toml`)
 
 ```toml
-url = "https://cepea.org.br/br/indicador/etanol.aspx"
+url_hidratado = "https://www.noticiasagricolas.com.br/cotacoes/sucroenergetico/indicador-semanal-etanol-hidratado-cepea-esalq"
+url_anidro = "https://www.noticiasagricolas.com.br/cotacoes/sucroenergetico/indicador-semanal-etanol-anidro-cepea-esalq"
 output_dir = "C:/Users/voce/Documents/cepea"   # forward slashes are fine
 output_file = "cepea_etanol.json"
 timeout_secs = 30
@@ -37,6 +37,19 @@ timeout_secs = 30
 
 The first run with no `config.toml` writes a template and exits without
 fetching — edit `output_dir`, then run again.
+
+Both URLs have defaults, so a `config.toml` from an earlier version (carrying a
+single `url = ...` key) keeps working untouched; the stale `url` is ignored.
+
+### Why not cepea.org.br directly?
+
+As of August 2026 cepea.org.br sits behind a Cloudflare **managed challenge**
+and answers `403` (`cf-mitigated: challenge`) to every non-browser client,
+regardless of User-Agent or header set. The indicators are therefore read from
+Notícias Agrícolas, which republishes the same CEPEA/Esalq weekly series —
+same values, same `DD - DD/MM/YYYY` period format. If both indicators fail the
+program says `bloqueio anti-bot` rather than a generic HTTP error, so the cause
+is legible in `cepea.log` later.
 
 ## Output shape
 
